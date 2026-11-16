@@ -2003,15 +2003,18 @@ async fn stale_and_current_leased_commits_serialize_on_the_lease_row() {
         }));
     }
     let mut committed = 0;
-    let mut fenced = 0;
+    let mut lost = 0;
     for h in handles {
         match h.await.unwrap() {
-            Ok(_) => committed += 1,
-            Err(CatalogError::LeaseLost { .. }) => fenced += 1,
+            Ok(CommitResult::Committed(_)) => committed += 1,
+            // The loser's transaction may begin only after the winner committed;
+            // the shared identity then reconciles as a replay instead of a fence.
+            Ok(CommitResult::AlreadyApplied(_)) => lost += 1,
+            Err(CatalogError::LeaseLost { .. }) => lost += 1,
             Err(e) => panic!("unexpected {e:?}"),
         }
     }
-    assert_eq!((committed, fenced), (1, 1));
+    assert_eq!((committed, lost), (1, 1));
 
     let live = catalog.live_partition_parts(ht, &day1).await.unwrap();
     assert_eq!(live.len(), 1);
