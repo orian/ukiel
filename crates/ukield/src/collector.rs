@@ -49,31 +49,28 @@ pub struct Collector {
     fanout: i64,
     finalize_after_secs: f64,
     cache_dir: String,
-    /// (topic, hypertable name) for every table declaring a topic.
-    routes: Vec<(String, String)>,
+    /// Resolve selected Kafka edges from catalog authority on every tick.
+    pipelines: Vec<String>,
     kafka: Option<Arc<BaseConsumer>>,
 }
 
 impl Collector {
     fn from_config(cfg: &UkieldConfig, catalog: PostgresCatalog) -> Self {
-        let routes: Vec<(String, String)> = cfg
-            .tables
-            .iter()
-            .filter_map(|t| {
-                t.topic
-                    .as_ref()
-                    .map(|topic| (topic.clone(), t.name.clone()))
-            })
-            .collect();
+        let pipelines = if cfg.roles.contains(&crate::config::Role::Ingest) {
+            cfg.ingest.pipelines.clone()
+        } else {
+            vec![]
+        };
         // Consumer-lag family is disabled (quietly) when nothing declares a
         // topic — a query-only node must not build a Kafka client nor warn.
-        let kafka = if routes.is_empty() {
+        let kafka = if pipelines.is_empty() {
             tracing::info!("collector: no kafka topics configured; consumer-lag family disabled");
             None
         } else {
             match ClientConfig::new()
                 .set("bootstrap.servers", &cfg.ingest.brokers)
                 .set("group.id", format!("{}-collector", cfg.ingest.group_id))
+                .set("allow.auto.create.topics", "false")
                 .create::<BaseConsumer>()
             {
                 Ok(c) => Some(Arc::new(c)),
@@ -91,7 +88,7 @@ impl Collector {
             fanout: cfg.compactor.fanout as i64,
             finalize_after_secs: cfg.compactor.finalize_after_secs as f64,
             cache_dir: cfg.query.cache_dir.clone(),
-            routes,
+            pipelines,
             kafka,
         }
     }
@@ -198,9 +195,23 @@ impl Collector {
             .kafka
             .clone()
             .expect("kafka family runs only when built");
-        for (topic, ht_name) in &self.routes {
-            let ht = self.catalog.get_hypertable(ht_name).await?;
-            let offsets = self.catalog.ingest_offsets(ht.id, topic).await?;
+        for name in &self.pipelines {
+            let pipeline = self.catalog.get_pipeline(name).await?;
+            let ukiel_core::Endpoint::Kafka(source) = pipeline.definition.source else {
+                anyhow::bail!("selected ingest pipeline is not Kafka-sourced");
+            };
+            let source = self.catalog.get_stream_table_by_id(source).await?;
+            // The first tick can precede ingest's generation binding. There
+            // is no authoritative edge position to report until it finishes.
+            if source.topic_id.is_none() {
+                continue;
+            }
+            let topic = &source.definition.topic;
+            let ht = self
+                .catalog
+                .get_hypertable_by_id(pipeline.definition.target)
+                .await?;
+            let offsets = self.catalog.pipeline_offsets(ht.id, source.id).await?;
             // Blocking rdkafka metadata + watermark calls off the async runtime.
             let (c, t) = (consumer.clone(), topic.clone());
             let highs = tokio::task::spawn_blocking(move || {
@@ -218,7 +229,7 @@ impl Collector {
             .await??;
             for (partition, high) in highs {
                 let next = offsets.get(&partition).copied().unwrap_or(0);
-                gauge!("ingest_consumer_lag", "topic" => topic.clone(), "partition" => partition.to_string())
+                gauge!("ingest_consumer_lag", "topic" => topic.clone(), "hypertable"=>ht.name.clone(), "partition" => partition.to_string())
                     .set((high - next).max(0) as f64);
             }
         }
@@ -328,7 +339,7 @@ mod tests {
             fanout: 10,
             finalize_after_secs: 3600.0,
             cache_dir: String::new(),
-            routes: vec![],
+            pipelines: vec![],
             kafka: None,
         };
 

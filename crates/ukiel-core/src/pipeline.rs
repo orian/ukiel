@@ -61,6 +61,8 @@ pub struct StreamTableDefinition {
 pub struct StreamTable {
     pub id: StreamTableId,
     pub definition: StreamTableDefinition,
+    /// One-time observed broker generation. NULL means offsets cannot yet be used.
+    pub topic_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -16,6 +16,7 @@ listen = "127.0.0.1:18880"
 statement_timeout_secs = 30
 
 [ingest]
+pipelines = ["orders_ingest_v1"]
 brokers = "127.0.0.1:19092"
 group_id = "ukiel-mv-demo"
 flush_interval_ms = 500
@@ -42,8 +43,6 @@ interval_ms = 1000
 
 [[tables]]
 name = "orders"
-topic = "ukiel-demo-orders"
-ts_column = "ts"
 packing_key = "tenant_id"
 sort_key = ["tenant_id", "ts"]
 partition_columns = ["day"]
@@ -75,7 +74,6 @@ type = "int64"
 
 [[tables]]
 name = "sales"
-ts_column = "ts"
 packing_key = "tenant_id"
 sort_key = ["tenant_id", "product", "ts"]
 partition_columns = []
@@ -124,3 +122,49 @@ FROM orders
 GROUP BY tenant_id, product
 """
 error_policy = "stall"
+
+[[stream_tables]]
+name = "raw_orders"
+topic = "ukiel-demo-orders"
+
+[[stream_tables.columns]]
+name = "tenant_id"
+type = "int64"
+nullable = false
+
+[[stream_tables.columns]]
+name = "ts"
+type = "timestamp_ms"
+nullable = false
+
+[[stream_tables.columns]]
+name = "order_id"
+type = "utf8"
+
+[[stream_tables.columns]]
+name = "product"
+type = "utf8"
+
+[[stream_tables.columns]]
+name = "quantity"
+type = "int64"
+
+[[stream_tables.columns]]
+name = "amount_cents"
+type = "int64"
+
+[[pipelines]]
+name = "orders_ingest_v1"
+source_kind = "kafka"
+source = "raw_orders"
+target = "orders"
+event_time_column = "ts"
+error_policy = "stall"
+sql = """
+SELECT tenant_id, ts, order_id, product, quantity, amount_cents,
+       to_char(to_timestamp_millis(ts), '%Y-%m-%d') AS day
+FROM raw_orders
+WHERE CAST(ts AS DECIMAL(38,0)) BETWEEN
+      CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) - 315360000000
+  AND CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) + 3600000
+"""

@@ -11,8 +11,6 @@ const CONFIG: &str = r#"
     [object_store]
     [[tables]]
     name = "events"
-    topic = "events"
-    ts_column = "ts"
     packing_key = "tenant_id"
     sort_key = ["tenant_id", "ts"]
     partition_columns = ["day"]
@@ -38,8 +36,7 @@ fn table_config(name: &str, extra: &str) -> UkieldConfig {
         [object_store]
         [[tables]]
         name = "{name}"
-        ts_column = "ts"
-        packing_key = "tenant_id"
+            packing_key = "tenant_id"
         sort_key = ["tenant_id", "ts"]
         partition_columns = ["day"]
         {extra}
@@ -159,12 +156,15 @@ async fn pipeline_bootstrap_is_immutable_and_does_not_register_a_consumer() {
     let mut target = table_config("events_copy", "");
     target.tables[0].partition_columns.clear();
     bootstrap::apply(&catalog, &target.tables).await.unwrap();
-    let definition = ukield::config::MvPipelineConfig {
+    let definition = ukield::config::PipelineConfig {
         name: "copy_v1".into(),
         source: "events".into(),
         target: "events_copy".into(),
         sql: "SELECT * FROM events".into(),
         error_policy: ukiel_core::ErrorPolicy::Stall,
+        source_kind: ukiel_core::EndpointKind::Parquet,
+        delivery: Default::default(),
+        event_time_column: None,
     };
     for _ in 0..2 {
         bootstrap::apply_pipelines(
@@ -188,4 +188,76 @@ async fn pipeline_bootstrap_is_immutable_and_does_not_register_a_consumer() {
             .is_err()
     );
     assert_eq!(catalog.list_pipelines().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn kafka_definitions_validate_before_publication_and_stay_unbound_until_selected() {
+    let (_pg, catalog) = fresh_catalog().await;
+    let cfg: UkieldConfig = toml::from_str(CONFIG).unwrap();
+    bootstrap::apply(&catalog, &cfg.tables).await.unwrap();
+    let raw = r#"
+        [catalog]
+        url = "unused"
+        [object_store]
+        [[stream_tables]]
+        name = "raw_events"
+        topic = "events"
+        [[stream_tables.columns]]
+        name = "tenant_id"
+        type = "int64"
+        nullable = false
+        [[stream_tables.columns]]
+        name = "ts"
+        type = "timestamp_ms"
+        nullable = false
+        [[stream_tables.columns]]
+        name = "payload"
+        type = "utf8"
+        [[pipelines]]
+        name = "ingest_v1"
+        source_kind = "kafka"
+        source = "raw_events"
+        target = "events"
+        event_time_column = "ts"
+        sql = "SELECT tenant_id,ts,payload,'test' AS day FROM raw_events"
+    "#;
+    let mut cfg: UkieldConfig = toml::from_str(raw).unwrap();
+    for _ in 0..2 {
+        bootstrap::apply_stream_tables(&catalog, &cfg.stream_tables)
+            .await
+            .unwrap();
+        bootstrap::apply_pipelines(&catalog, &cfg.pipelines, Default::default())
+            .await
+            .unwrap();
+    }
+    let stream = catalog.get_stream_table("raw_events").await.unwrap();
+    assert!(
+        stream.topic_id.is_none(),
+        "bootstrap cannot adopt a broker generation"
+    );
+    cfg.pipelines[0].name = "bad_sql".into();
+    cfg.pipelines[0].sql = "SELECT missing FROM raw_events".into();
+    assert!(
+        bootstrap::apply_pipelines(&catalog, &cfg.pipelines, Default::default())
+            .await
+            .is_err()
+    );
+    assert!(catalog.get_pipeline("bad_sql").await.is_err());
+    cfg.stream_tables[0].topic = "changed".into();
+    assert!(
+        bootstrap::apply_stream_tables(&catalog, &cfg.stream_tables)
+            .await
+            .is_err()
+    );
+    cfg.stream_tables[0].topic = "events".into();
+    cfg.stream_tables[0].columns[0].name = "__ukiel_spoof".into();
+    assert!(
+        bootstrap::apply_stream_tables(&catalog, &cfg.stream_tables)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog.get_stream_table("raw_events").await.unwrap(),
+        stream
+    );
 }

@@ -114,7 +114,7 @@ it does not mean the implementation or tests have been completed.
   write-time expressions, and lost acknowledgements. Runtime integration is
   recorded in the checkpoint above.
 
-- [ ] **R4 [P1]: Persist physical Kafka topic identity to detect recreation
+- [x] **R4 [P1]: Persist physical Kafka topic identity to detect recreation
   (Tasks 1 and 5).** The proposed stream-table row stores a topic name, but
   startup promises to reject topic recreation. A replacement topic with the
   same name, partition count, and LogAppendTime configuration can contain the
@@ -317,9 +317,9 @@ Stream schemas may not declare names beginning `__ukiel_`. The pipeline decides
 whether to reject NULL. The default event bound is ordinary immutable SQL:
 
 ```sql
-WHERE __ukiel_kafka_append_time_ms IS NOT NULL
-  AND ts >= __ukiel_kafka_append_time_ms - 315360000000
-  AND ts <= __ukiel_kafka_append_time_ms + 3600000
+WHERE CAST(ts AS DECIMAL(38,0)) BETWEEN
+      CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) - 315360000000
+  AND CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) + 3600000
 ```
 
 The engine never parses partitions or knows what “old” means. The legacy
@@ -578,10 +578,10 @@ clock, random values, or computed output.
 
 ## Global constraints
 
-- Rust edition 2024, toolchain >= 1.98; keep DataFusion 54 and Arrow/Parquet
-  58.3 pinned in lockstep.
-- Migration is exactly `crates/ukiel-catalog/migrations/0002_pipelines.sql` on
-  the current consolidated tree. Refuse to edit `0001_init.sql`.
+- Rust edition 2024, toolchain >= 1.98; DataFusion 55.2.0 and Arrow/Parquet
+  59.3.2 follow the executed dependency refresh.
+- Preserve shipped `0001_init.sql` and `0002_pipelines.sql`. Additive
+  `0003_stream_topic_identity.sql` binds the physical Kafka topic UUID.
 - Kafka group offsets are never read or committed. Edge-scoped catalog offsets
   remain atomic with target parts and retain the existing offset CAS.
 - Kafka topics are externally provisioned; auto-creation is disabled and

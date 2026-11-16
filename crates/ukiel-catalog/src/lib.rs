@@ -19,7 +19,7 @@ pub use error::{CatalogError, CatalogErrorClass};
 pub use faults::CommitFault;
 pub use gc::GcBacklogs;
 pub use leases::CompactionLease;
-pub use offsets::OffsetRange;
+pub use offsets::{OffsetRange, StreamBinding};
 pub use parts::CandidateWindow;
 
 #[cfg(test)]

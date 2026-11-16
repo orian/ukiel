@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::config::ClientConfig;
-use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ukiel_catalog::PostgresCatalog;
 use ukiel_compactor::CompactorError;
 use ukiel_compactor::compactor::{Compactor, CompactorConfig};
 use ukiel_core::{HypertableId, NamespaceId};
-use ukiel_ingest::config::{IngestConfig, TableRoute};
+use ukiel_ingest::config::IngestConfig;
 use ukiel_ingest::consumer::IngestWorker;
 use ukiel_query::server::{AppState, router};
 
@@ -187,6 +188,7 @@ impl Stack {
             .await
             .expect("create logical table");
 
+        self.ensure_topic(&topic).await;
         Table {
             hypertable_id: ht,
             hypertable_name,
@@ -225,6 +227,7 @@ impl Stack {
                 .expect("create logical table");
         }
 
+        self.ensure_topic(&topic).await;
         Table {
             hypertable_id: ht,
             hypertable_name,
@@ -235,29 +238,79 @@ impl Stack {
         }
     }
 
-    /// Blocks until `topic` exists with at least one partition (broker
-    /// auto-create is enabled, so a metadata fetch materializes it). The ingest
-    /// worker assigns partitions once at startup; without this it could race a
-    /// cold topic, see zero partitions, and silently consume nothing.
+    /// Fixture provisioning is a control-plane action; workers never create topics.
     pub async fn ensure_topic(&self, topic: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(md) = self
-                .producer
-                .client()
-                .fetch_metadata(Some(topic), Duration::from_secs(5))
-                && let Some(t) = md.topics().iter().find(|t| t.name() == topic)
-                && t.error().is_none()
-                && !t.partitions().is_empty()
-            {
-                return;
+        let admin: AdminClient<_> = ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .create()
+            .unwrap();
+        let result = admin
+            .create_topics(
+                &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))
+                    .set("message.timestamp.type", "LogAppendTime")],
+                &AdminOptions::new().operation_timeout(Some(Duration::from_secs(10))),
+            )
+            .await
+            .expect("create topic");
+        for item in result {
+            if let Err((_, error)) = item {
+                assert_eq!(error, rdkafka::types::RDKafkaErrorCode::TopicAlreadyExists);
             }
-            assert!(
-                Instant::now() < deadline,
-                "topic '{topic}' never became ready"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// Explicit fixture SQL, including the wide historical-data time window.
+    /// Production workers do not infer schemas, partition functions or filters.
+    pub async fn configure_ingest(&self, ht: HypertableId, topic: &str, timestamp: &str) -> String {
+        use ukiel_core::{
+            Delivery, Endpoint, ErrorPolicy, PipelineDefinition, StreamTableDefinition,
+        };
+        let target = self.catalog.get_hypertable_by_id(ht).await.unwrap();
+        let mut fields = target.table_schema["fields"].as_array().unwrap().clone();
+        fields.retain(|f| f.get("materialized").is_none() && f.get("alias").is_none());
+        for field in &mut fields {
+            let f = field.as_object_mut().unwrap();
+            f.remove("default");
+            let name = f["name"].as_str().unwrap();
+            let required = name == target.packing_key || name == timestamp;
+            f.insert("nullable".into(), json!(!required));
+        }
+        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        let projection = fields
+            .iter()
+            .map(|f| quote(f["name"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!("raw_{topic}");
+        let stream = self
+            .catalog
+            .ensure_stream_table(&StreamTableDefinition {
+                name: source.clone(),
+                topic: topic.into(),
+                format: "json".into(),
+                schema: json!({"fields": fields}),
+            })
+            .await
+            .unwrap();
+        let ts = quote(timestamp);
+        let day = if target.partition_spec["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "day")
+        {
+            format!(", to_char(to_timestamp_millis({ts}), '%Y-%m-%d') AS day")
+        } else {
+            String::new()
+        };
+        let name = format!("ingest_{source}_{}", ht.0);
+        self.catalog.ensure_pipeline(&PipelineDefinition {
+            name: name.clone(), source: Endpoint::Kafka(stream.id), target: ht,
+            sql: format!("SELECT {projection}{day} FROM {} WHERE CAST({ts} AS DECIMAL(38,0)) BETWEEN CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) - 2592000000000 AND CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) + 3600000", quote(&source)),
+            delivery: Delivery::ExactlyOnce, error_policy: ErrorPolicy::Stall,
+            event_time_column: Some(timestamp.into()),
+        }).await.unwrap();
+        name
     }
 
     /// Spawns an in-process ingest worker with a fast (1s) flush interval —
@@ -278,16 +331,11 @@ impl Stack {
             l0_slowdown_parts: ukiel_ingest::config::defaults::L0_SLOWDOWN_PARTS,
             l0_stop_parts: ukiel_ingest::config::defaults::L0_STOP_PARTS,
             warn_partitions_per_flush: ukiel_ingest::config::defaults::WARN_PARTITIONS_PER_FLUSH,
-            // Scenario fixtures use 1970 epoch-ms timestamps; widen the past
-            // bound so the event-time rail (issue 0004) keeps them.
-            max_event_age_days: 30_000,
-            max_event_future_secs: 3600,
-            tables: vec![TableRoute {
-                topic: table.topic.clone(),
-                hypertable: table.hypertable_name.clone(),
-                ts_column: table.ts_column.clone(),
-            }],
-            ready: None,
+            pipelines: vec![
+                self.configure_ingest(table.hypertable_id, &table.topic, &table.ts_column)
+                    .await,
+            ],
+            ..IngestConfig::default()
         };
         let worker = IngestWorker::new(self.catalog.clone(), self.store.clone(), config);
         let shutdown = CancellationToken::new();
@@ -416,6 +464,10 @@ impl Stack {
         shutdown: CancellationToken,
         injected: Option<PostgresCatalog>,
     ) -> (String, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        self.ensure_topic(&table.topic).await;
+        let pipeline = self
+            .configure_ingest(table.hypertable_id, &table.topic, &table.ts_column)
+            .await;
         let cfg_toml = format!(
             r#"
             roles = ["ingest", "query", "compactor", "gc"]
@@ -434,7 +486,7 @@ impl Stack {
             [object_store]
             kind = "s3"
             endpoint = "{s3}"
-            bucket = "ukiel"
+            bucket = "{bucket}"
             access_key_id = "minioadmin"
             secret_access_key = "minioadmin"
             allow_http = true
@@ -446,7 +498,7 @@ impl Stack {
             brokers = "{brokers}"
             group_id = "s10-{nonce}"
             flush_interval_ms = 500
-            max_event_age_days = 30000
+            pipelines = ["{pipeline}"]
 
             [compactor]
             poll_interval_ms = 500
@@ -457,33 +509,11 @@ impl Stack {
             [collector]
             interval_ms = 500
 
-            [[tables]]
-            name = "{ht}"
-            topic = "{topic}"
-            ts_column = "ts"
-            packing_key = "tenant_id"
-            sort_key = ["tenant_id", "ts"]
-            partition_columns = ["day"]
-            namespaces = [{ns}]
-
-            [[tables.columns]]
-            name = "tenant_id"
-            type = "int64"
-
-            [[tables.columns]]
-            name = "ts"
-            type = "timestamp_ms"
-
-            [[tables.columns]]
-            name = "payload"
-            type = "utf8"
             "#,
             s3 = env_or("UKIEL_E2E_S3", "http://127.0.0.1:19000"),
             brokers = self.brokers,
             nonce = self.nonce,
-            ht = table.hypertable_name,
-            topic = table.topic,
-            ns = table.namespace.0,
+            bucket = env_or("UKIEL_E2E_BUCKET", "ukiel"),
         );
         let cfg: ukield::config::UkieldConfig =
             toml::from_str(&cfg_toml).expect("s10 ukield config");

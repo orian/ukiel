@@ -64,6 +64,7 @@ fn stream_table(row: PgRow) -> Result<StreamTable, CatalogError> {
     }
     Ok(StreamTable {
         id: StreamTableId(row.try_get("id")?),
+        topic_id: row.try_get("topic_id")?,
         definition: StreamTableDefinition {
             name: row.try_get("name")?,
             topic: row.try_get("topic")?,
@@ -74,6 +75,64 @@ fn stream_table(row: PgRow) -> Result<StreamTable, CatalogError> {
 }
 
 impl PostgresCatalog {
+    /// Bind an observed physical topic generation once. Existing progress with
+    /// an unknown generation may only be adopted under an explicit operator pin.
+    /// This also upgrades legacy topic-scoped offsets in the same transaction.
+    pub async fn bind_stream_topic(
+        &self,
+        id: StreamTableId,
+        observed: uuid::Uuid,
+        expected: Option<uuid::Uuid>,
+    ) -> Result<StreamTable, CatalogError> {
+        if observed.is_nil() || expected.is_some_and(|expected| expected != observed) {
+            return Err(CatalogError::InvalidPipeline(
+                "Kafka topic ID is unavailable or differs from the configured pin".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut stream = stream_table(sqlx::query("SELECT id,name,topic,format,table_schema,topic_id FROM stream_tables WHERE id=$1 FOR UPDATE")
+            .bind(id.0).fetch_optional(&mut *tx).await?
+            .ok_or_else(|| CatalogError::NotFound(format!("stream table {id}")))?)?;
+        if let Some(original) = stream.topic_id {
+            if original != observed {
+                return Err(CatalogError::InvalidPipeline(format!(
+                    "Kafka topic {} was recreated: expected {original}, observed {observed}",
+                    stream.definition.topic
+                )));
+            }
+        } else {
+            let progressed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM ingest_offsets WHERE topic=$1 AND next_offset > 0)",
+            )
+            .bind(&stream.definition.topic)
+            .fetch_one(&mut *tx)
+            .await?;
+            if progressed && expected != Some(observed) {
+                return Err(CatalogError::InvalidPipeline(format!(
+                    "stream {} has legacy offsets with unknown topic generation; stop old writers and explicitly pin topic_id {observed} to adopt them",
+                    stream.definition.name
+                )));
+            }
+            sqlx::query("UPDATE stream_tables SET topic_id=$2 WHERE id=$1")
+                .bind(id.0)
+                .bind(observed)
+                .execute(&mut *tx)
+                .await?;
+            stream.topic_id = Some(observed);
+        }
+        let mismatched: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ingest_offsets WHERE topic=$1 AND stream_table_id IS NOT NULL AND stream_table_id<>$2)")
+            .bind(&stream.definition.topic).bind(id.0).fetch_one(&mut *tx).await?;
+        if mismatched {
+            return Err(CatalogError::Invariant(
+                "topic offsets belong to another stream table".into(),
+            ));
+        }
+        sqlx::query("UPDATE ingest_offsets SET stream_table_id=$1 WHERE topic=$2 AND stream_table_id IS NULL")
+            .bind(id.0).bind(&stream.definition.topic).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(stream)
+    }
+
     pub async fn ensure_stream_table(
         &self,
         def: &StreamTableDefinition,
@@ -98,7 +157,7 @@ impl PostgresCatalog {
             .bind(&def.name).bind(&def.topic).bind(&def.format).bind(&def.schema).execute(&mut *tx).await?;
         let found = stream_table(
             sqlx::query(
-                "SELECT id,name,topic,format,table_schema FROM stream_tables WHERE name=$1",
+                "SELECT id,name,topic,format,table_schema,topic_id FROM stream_tables WHERE name=$1",
             )
             .bind(&def.name)
             .fetch_one(&mut *tx)
@@ -110,15 +169,13 @@ impl PostgresCatalog {
                 def.name
             )));
         }
-        sqlx::query("UPDATE ingest_offsets SET stream_table_id=$1 WHERE topic=$2 AND stream_table_id IS NULL")
-            .bind(found.id.0).bind(&def.topic).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(found)
     }
 
     pub async fn get_stream_table(&self, name: &str) -> Result<StreamTable, CatalogError> {
         let row = sqlx::query(
-            "SELECT id,name,topic,format,table_schema FROM stream_tables WHERE name=$1",
+            "SELECT id,name,topic,format,table_schema,topic_id FROM stream_tables WHERE name=$1",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -131,12 +188,13 @@ impl PostgresCatalog {
         &self,
         id: StreamTableId,
     ) -> Result<StreamTable, CatalogError> {
-        let row =
-            sqlx::query("SELECT id,name,topic,format,table_schema FROM stream_tables WHERE id=$1")
-                .bind(id.0)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| CatalogError::NotFound(format!("stream table {id}")))?;
+        let row = sqlx::query(
+            "SELECT id,name,topic,format,table_schema,topic_id FROM stream_tables WHERE id=$1",
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("stream table {id}")))?;
         stream_table(row)
     }
 

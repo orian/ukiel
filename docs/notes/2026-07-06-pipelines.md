@@ -6,10 +6,10 @@ the only storage engine) or `kafka` (a topic endpoint with a schema). This
 replaces the bespoke `TableRoute` ingest config and generalizes the MV design;
 roadmap plan 8 is authored against this note.
 
-**2026-10-22 implementation:** the Parquet-to-Parquet MV path and opt-in daemon
-role are implemented. See [configuration and operations](2026-10-22-materialized-views.md).
-Kafka SQL routing and egress below remain planned; existing Kafka ingestion
-continues using `TableRoute`.
+**2026-10-26 implementation:** Kafka-to-Parquet SQL ingestion and the
+Parquet-to-Parquet MV path are implemented. See [Kafka configuration and rollout](2026-10-26-kafka-sql-pipelines.md)
+and [MV configuration and operations](2026-10-22-materialized-views.md).
+Egress below remains planned.
 
 ## Table engines
 
@@ -41,7 +41,7 @@ Example (ingest):
 PIPELINE ingest_events FROM kafka_events TO events AS
   SELECT tenant_id, ts,
          coalesce(amount, 0.0) AS amount,
-         date_trunc_day(ts)    AS day
+         to_char(to_timestamp_millis(ts), '%Y-%m-%d') AS day
   FROM kafka_events
   WHERE tenant_id IS NOT NULL
 ```
@@ -69,10 +69,11 @@ Both exist (as in ClickHouse); the rule:
 
 ## Delivery semantics (per-pipeline `delivery` property)
 
-**Inbound (kafka → parquet): exactly-once, unchanged.** The pipeline SQL runs
+**Inbound (kafka → parquet): exactly-once.** The pipeline SQL runs
 between decode and write; Kafka offsets still commit in the same Postgres
 transaction as the parts (`ingest_offsets`), and Kafka group offsets are never
-used. The pipeline model does not touch this mechanism.
+used. Progress is scoped to the stream/target edge, bound to a physical Kafka topic
+UUID, and fenced by offset CAS. Immutable SQL replacements resume that edge.
 
 **Outbound (parquet → kafka): three levels, choose per pipeline:**
 

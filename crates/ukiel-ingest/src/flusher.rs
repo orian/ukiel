@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use metrics::{counter, histogram};
 use object_store::ObjectStore;
-use ukiel_catalog::{OffsetRange, PostgresCatalog};
+use ukiel_catalog::{OffsetRange, PostgresCatalog, StreamBinding};
 use ukiel_core::{CommitResult, Hypertable, HypertableId, IngestRange, OperationIdentity};
 
 use crate::IngestError;
@@ -25,6 +25,7 @@ use ukiel_write::{AddCommit, L0Writer};
 /// changes nothing about the mapping must not change it, or every deploy would
 /// orphan every in-flight identity.
 pub const INGEST_TRANSFORMATION_VERSION: u32 = 1;
+pub const PIPELINE_INGEST_TRANSFORMATION_VERSION: u32 = 1;
 
 /// The identity of "consume exactly these offsets into this hypertable".
 ///
@@ -73,13 +74,60 @@ impl Flusher {
         items: Vec<FlushItem>,
         offsets: Vec<OffsetRange>,
     ) -> Result<CommitResult, IngestError> {
+        let identity = ingest_identity(hypertable.id, &offsets)?;
+        self.publish(
+            hypertable,
+            items,
+            AddCommit::Ingest {
+                offsets: &offsets,
+                identity: &identity,
+            },
+        )
+        .await
+    }
+
+    pub async fn flush_pipeline(
+        &self,
+        hypertable: &Hypertable,
+        items: Vec<FlushItem>,
+        offsets: &[OffsetRange],
+        identity: &OperationIdentity,
+        binding: StreamBinding,
+    ) -> Result<CommitResult, IngestError> {
+        self.publish(
+            hypertable,
+            items,
+            AddCommit::PipelineIngest {
+                offsets,
+                identity,
+                binding,
+            },
+        )
+        .await
+    }
+
+    async fn publish(
+        &self,
+        hypertable: &Hypertable,
+        items: Vec<FlushItem>,
+        commit: AddCommit<'_>,
+    ) -> Result<CommitResult, IngestError> {
         // Metric inputs captured before `items` is consumed (metrics P1).
         let flush_rows: u64 = items.iter().map(|i| i.part.row_count.max(0) as u64).sum();
         let flush_bytes: u64 = items.iter().map(|i| i.part.bytes.len() as u64).sum();
         let flush_partitions = items.len();
         let started = std::time::Instant::now();
 
-        let result = self.flush_inner(hypertable, items, offsets).await;
+        let result = L0Writer::new(self.catalog.clone(), self.store.clone())
+            .publish_add(hypertable, items, commit)
+            .await
+            .map_err(IngestError::from)
+            .inspect_err(|e| {
+                if matches!(e, IngestError::Catalog(c) if c.is_recoverable_transport()) {
+                    metrics::counter!("catalog_ambiguous_mutation_total", "role" => "ingest")
+                        .increment(1);
+                }
+            });
 
         match &result {
             Ok(_) => {
@@ -95,49 +143,5 @@ impl Flusher {
             }
         }
         result
-    }
-
-    async fn flush_inner(
-        &self,
-        hypertable: &Hypertable,
-        items: Vec<FlushItem>,
-        offsets: Vec<OffsetRange>,
-    ) -> Result<CommitResult, IngestError> {
-        // Before a single byte is uploaded: the operation's identity is the
-        // offsets it consumes, and nothing about this attempt. Building it here
-        // — rather than at commit time — is also what makes a malformed batch
-        // (inverted or overlapping ranges) fail before it costs an upload.
-        let identity = ingest_identity(hypertable.id, &offsets)?;
-
-        // A transport failure *around* this commit leaves the transaction's
-        // outcome unknown: it may have committed and lost the acknowledgement.
-        // It is never retried in place — that could double-apply it — and the
-        // worker is torn down.
-        //
-        // Recovery was already safe without the answer, because Kafka and the
-        // catalog offsets are the log: the rebuilt worker reloads offsets and
-        // seeks, replaying the batch only if the commit did not land, and
-        // uploaded-but-uncommitted objects stay intent-covered and are reaped as
-        // orphans. What the identity adds is that the outcome is now *knowable*:
-        // the error carries it, and the supervisor asks the catalog which of the
-        // two it was instead of arranging not to need to know.
-        let result = L0Writer::new(self.catalog.clone(), self.store.clone())
-            .publish_add(
-                hypertable,
-                items,
-                AddCommit::Ingest {
-                    offsets: &offsets,
-                    identity: &identity,
-                },
-            )
-            .await
-            .map_err(IngestError::from)
-            .inspect_err(|e| {
-                if matches!(e, IngestError::Catalog(c) if c.is_recoverable_transport()) {
-                    metrics::counter!("catalog_ambiguous_mutation_total", "role" => "ingest")
-                        .increment(1);
-                }
-            })?;
-        Ok(result)
     }
 }

@@ -5,6 +5,8 @@ pub mod config;
 pub mod consumer;
 mod error;
 pub mod flusher;
+pub mod schema;
+pub mod topic;
 pub mod writer;
 
 pub use error::IngestError;

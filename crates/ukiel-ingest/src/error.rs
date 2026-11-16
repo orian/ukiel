@@ -1,6 +1,10 @@
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     #[error(transparent)]
+    Pipeline(#[from] ukiel_pipeline::PipelineError),
+    #[error("invalid pipeline output: {0}")]
+    InvalidOutput(String),
+    #[error(transparent)]
     Schema(#[from] ukiel_core::SchemaError),
     #[error(transparent)]
     Arrow(#[from] arrow::error::ArrowError),
@@ -43,8 +47,18 @@ impl From<ukiel_write::WriteError> for IngestError {
             WriteError::Expr(e) => Self::Expr(e),
             WriteError::SortKey(e) => Self::SortKey(e),
             WriteError::EmptyBatch => Self::EmptyFlush,
-            WriteError::InvalidTarget(e) => Self::Config(e),
+            WriteError::InvalidTarget(e) => Self::InvalidOutput(e),
             WriteError::BudgetExceeded(n) => Self::Config(format!("write input exceeds {n} bytes")),
+        }
+    }
+}
+
+impl IngestError {
+    pub(crate) fn is_data_error(&self) -> bool {
+        match self {
+            Self::Pipeline(error) => error.is_runtime_data_error(),
+            Self::Arrow(_) | Self::Expr(_) | Self::InvalidOutput(_) => true,
+            _ => false,
         }
     }
 }

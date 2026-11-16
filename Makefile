@@ -27,7 +27,8 @@ e2e-ha:
 	docker compose --profile ha up -d --wait
 	trap 'docker compose --profile ha down -v' EXIT; \
 	  UKIEL_E2E_HA=1 cargo test -p ukiel-e2e --test s10_catalog_recovery -- --ignored --test-threads=1 && \
-	  UKIEL_E2E_HA=1 cargo test -p ukiel-e2e --test s11_ambiguous_mutation -- --ignored --test-threads=1
+	  UKIEL_E2E_HA=1 cargo test -p ukiel-e2e --test s11_ambiguous_mutation -- --ignored --test-threads=1 && \
+	  UKIEL_E2E_HA=1 cargo test -p ukiel-e2e --test s12_materialized_views mv_lost_ack -- --ignored --test-threads=1
 
 e2e-up:
 	docker compose up -d --wait
@@ -60,6 +61,7 @@ bench-report:
 # Run the all-in-one server against the compose stack with the example config.
 play:
 	docker compose up -d --wait
+	docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic events --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime
 	cargo run -p ukield -- --config ukield.example.toml
 
 # Seeded orders + sales MV, with its own stack. Ctrl-C stops it and retains data.

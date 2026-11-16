@@ -33,9 +33,11 @@ pub struct UkieldConfig {
     /// Tables bootstrapped idempotently at startup.
     #[serde(default)]
     pub tables: Vec<TableConfig>,
-    /// Immutable Parquet-source pipeline definitions to bootstrap.
     #[serde(default)]
-    pub pipelines: Vec<MvPipelineConfig>,
+    pub stream_tables: Vec<StreamTableConfig>,
+    /// Immutable Kafka/Parquet-source pipeline definitions to bootstrap.
+    #[serde(default)]
+    pub pipelines: Vec<PipelineConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -203,6 +205,22 @@ impl Default for QueryConfig {
 /// runs both roles (a split deployment can't see both sides — the invariant
 /// note stays in the config comment).
 pub fn validate(cfg: &UkieldConfig) -> anyhow::Result<()> {
+    if cfg.roles.contains(&Role::Ingest) && cfg.ingest.pipelines.is_empty() {
+        anyhow::bail!("ingest.pipelines must be non-empty when the ingest role is enabled");
+    }
+    let ingest = &cfg.ingest;
+    if ingest.flush_interval_ms == 0
+        || ingest.max_buffer_rows == 0
+        || [
+            ingest.input_bytes,
+            ingest.output_bytes,
+            ingest.output_rows,
+            ingest.operator_memory_bytes,
+        ]
+        .contains(&0)
+    {
+        anyhow::bail!("ingest flush, buffer and execution limits must be positive");
+    }
     if !cfg.query.cache_dir.is_empty()
         && (cfg.query.cache_max_bytes == 0
             || cfg.query.cache_max_entries == 0
@@ -316,7 +334,7 @@ fn validate_catalog(cat: &CatalogConfig) -> anyhow::Result<()> {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IngestSection {
     pub brokers: String,
     pub group_id: String,
@@ -330,15 +348,16 @@ pub struct IngestSection {
     /// Warn when one flush spans more than this many partitions (backfill
     /// fan-out detector; no hard cap).
     pub warn_partitions_per_flush: usize,
-    /// Issue 0004: skip events older than this many days (raise for backfills).
-    pub max_event_age_days: u64,
-    /// Issue 0004: skip events from further in the future than this (unit-bug
-    /// detector / clock-skew allowance).
-    pub max_event_future_secs: u64,
+    pub pipelines: Vec<String>,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+    pub output_rows: usize,
+    pub operator_memory_bytes: usize,
 }
 
 impl Default for IngestSection {
     fn default() -> Self {
+        let limits = ukiel_pipeline::ExecutionLimits::default();
         Self {
             brokers: "127.0.0.1:9092".to_string(),
             group_id: "ukield".to_string(),
@@ -347,8 +366,38 @@ impl Default for IngestSection {
             l0_slowdown_parts: ukiel_ingest::config::defaults::L0_SLOWDOWN_PARTS,
             l0_stop_parts: ukiel_ingest::config::defaults::L0_STOP_PARTS,
             warn_partitions_per_flush: ukiel_ingest::config::defaults::WARN_PARTITIONS_PER_FLUSH,
-            max_event_age_days: 3650,
-            max_event_future_secs: 3600,
+            pipelines: vec![],
+            input_bytes: limits.input_bytes,
+            output_bytes: limits.output_bytes,
+            output_rows: limits.output_rows,
+            operator_memory_bytes: limits.operator_memory_bytes,
+        }
+    }
+}
+
+impl IngestSection {
+    pub fn worker_config(
+        &self,
+        streams: &[StreamTableConfig],
+    ) -> ukiel_ingest::config::IngestConfig {
+        ukiel_ingest::config::IngestConfig {
+            brokers: self.brokers.clone(),
+            group_id: self.group_id.clone(),
+            flush_interval_ms: self.flush_interval_ms,
+            max_buffer_rows: self.max_buffer_rows,
+            l0_slowdown_parts: self.l0_slowdown_parts,
+            l0_stop_parts: self.l0_stop_parts,
+            warn_partitions_per_flush: self.warn_partitions_per_flush,
+            pipelines: self.pipelines.clone(),
+            topic_ids: streams
+                .iter()
+                .filter_map(|s| s.topic_id.map(|id| (s.name.clone(), id)))
+                .collect(),
+            input_bytes: self.input_bytes,
+            output_bytes: self.output_bytes,
+            output_rows: self.output_rows,
+            operator_memory_bytes: self.operator_memory_bytes,
+            ready: None,
         }
     }
 }
@@ -395,13 +444,48 @@ impl MvSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct MvPipelineConfig {
+pub struct PipelineConfig {
     pub name: String,
     pub source: String,
+    #[serde(default = "parquet_source")]
+    pub source_kind: ukiel_core::EndpointKind,
     pub target: String,
     pub sql: String,
     #[serde(default)]
     pub error_policy: ukiel_core::ErrorPolicy,
+    #[serde(default)]
+    pub delivery: ukiel_core::Delivery,
+    #[serde(default)]
+    pub event_time_column: Option<String>,
+}
+
+fn parquet_source() -> ukiel_core::EndpointKind {
+    ukiel_core::EndpointKind::Parquet
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StreamTableConfig {
+    pub name: String,
+    pub topic: String,
+    #[serde(default = "json_format")]
+    pub format: String,
+    pub columns: Vec<ColumnConfig>,
+    /// Assertion/adoption pin, not a mutable catalog definition field.
+    #[serde(default)]
+    pub topic_id: Option<uuid::Uuid>,
+}
+fn json_format() -> String {
+    "json".into()
+}
+impl StreamTableConfig {
+    pub fn definition(&self) -> ukiel_core::StreamTableDefinition {
+        ukiel_core::StreamTableDefinition {
+            name: self.name.clone(),
+            topic: self.topic.clone(),
+            format: self.format.clone(),
+            schema: columns_schema(&self.columns),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -493,15 +577,10 @@ impl Default for CollectorSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableConfig {
     /// Hypertable name; bootstrapped logical tables share it.
     pub name: String,
-    /// Kafka topic feeding this table; omit for query-only tables.
-    /// (Pre-plan-8 routing — becomes a pipeline definition later.)
-    #[serde(default)]
-    pub topic: Option<String>,
-    /// Epoch-millis column used for sorting and the `day` partition.
-    pub ts_column: String,
     pub packing_key: String,
     pub sort_key: Vec<String>,
     #[serde(default)]
@@ -558,33 +637,35 @@ impl UkieldConfig {
 impl TableConfig {
     /// The catalog schema JSON (`TableColumns` format) for this table.
     pub fn schema_json(&self) -> serde_json::Value {
-        let fields: Vec<serde_json::Value> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut field = serde_json::json!({ "name": c.name, "type": c.type_name });
-                let obj = field.as_object_mut().expect("object literal");
-                if let Some(n) = c.nullable {
-                    obj.insert("nullable".to_string(), serde_json::json!(n));
-                }
-                if let Some(e) = &c.default {
-                    obj.insert("default".to_string(), serde_json::json!(e));
-                }
-                if let Some(e) = &c.materialized {
-                    obj.insert("materialized".to_string(), serde_json::json!(e));
-                }
-                if let Some(e) = &c.alias {
-                    obj.insert("alias".to_string(), serde_json::json!(e));
-                }
-                field
-            })
-            .collect();
-        serde_json::json!({ "fields": fields })
+        columns_schema(&self.columns)
     }
-
     pub fn partition_spec(&self) -> serde_json::Value {
         serde_json::json!({ "columns": self.partition_columns })
     }
+}
+
+fn columns_schema(columns: &[ColumnConfig]) -> serde_json::Value {
+    let fields: Vec<serde_json::Value> = columns
+        .iter()
+        .map(|c| {
+            let mut field = serde_json::json!({ "name": c.name, "type": c.type_name });
+            let obj = field.as_object_mut().expect("object literal");
+            if let Some(n) = c.nullable {
+                obj.insert("nullable".to_string(), serde_json::json!(n));
+            }
+            if let Some(e) = &c.default {
+                obj.insert("default".to_string(), serde_json::json!(e));
+            }
+            if let Some(e) = &c.materialized {
+                obj.insert("materialized".to_string(), serde_json::json!(e));
+            }
+            if let Some(e) = &c.alias {
+                obj.insert("alias".to_string(), serde_json::json!(e));
+            }
+            field
+        })
+        .collect();
+    serde_json::json!({ "fields": fields })
 }
 
 #[cfg(test)]
@@ -602,10 +683,11 @@ mod tests {
         secret_access_key = "minioadmin"
         allow_http = true
 
+        [ingest]
+        pipelines = ["events_ingest_v1"]
+
         [[tables]]
         name = "events"
-        topic = "events"
-        ts_column = "ts"
         packing_key = "tenant_id"
         sort_key = ["tenant_id", "ts"]
         partition_columns = ["day"]
@@ -673,7 +755,7 @@ mod tests {
         assert!(cfg.metrics_listen.is_empty());
 
         let table = &cfg.tables[0];
-        assert_eq!(table.topic.as_deref(), Some("events"));
+        assert_eq!(cfg.ingest.pipelines, ["events_ingest_v1"]);
         assert_eq!(table.namespaces, vec![1, 2]);
         assert_eq!(
             table.schema_json(),
@@ -854,5 +936,40 @@ mod tests {
             std::env::remove_var("UKIELD_CATALOG_URL");
         }
         std::fs::remove_file(path).ok();
+    }
+    #[test]
+    fn explicit_ingest_selection_and_old_knob_rejection() {
+        let mut cfg: UkieldConfig = toml::from_str(EXAMPLE).unwrap();
+        cfg.ingest.pipelines.clear();
+        assert!(
+            validate(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("pipelines")
+        );
+        for setting in ["topic = 'events'", "ts_column = 'ts'"] {
+            let old = EXAMPLE.replace(
+                "name = \"events\"",
+                &format!("name = \"events\"\n{setting}"),
+            );
+            assert!(toml::from_str::<UkieldConfig>(&old).is_err());
+        }
+        for setting in ["max_event_age_days = 3650", "max_event_future_secs = 3600"] {
+            let old = EXAMPLE.replace("[ingest]", &format!("[ingest]\n{setting}"));
+            assert!(toml::from_str::<UkieldConfig>(&old).is_err());
+        }
+        for raw in [
+            include_str!("../../../ukield.example.toml"),
+            include_str!("../../../examples/mv-demo/ukield.toml"),
+        ] {
+            let cfg: UkieldConfig = toml::from_str(raw).unwrap();
+            validate(&cfg).unwrap();
+            assert!(!cfg.stream_tables.is_empty());
+            assert!(cfg.ingest.pipelines.iter().all(|name| {
+                cfg.pipelines
+                    .iter()
+                    .any(|p| &p.name == name && p.source_kind == ukiel_core::EndpointKind::Kafka)
+            }));
+        }
     }
 }

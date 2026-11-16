@@ -138,6 +138,17 @@ async fn stream_bootstrap_adopts_legacy_offsets_and_rejects_reserved_fields() {
     };
     let stream = catalog.ensure_stream_table(&def).await.unwrap();
     assert_eq!(catalog.ensure_stream_table(&def).await.unwrap(), stream);
+    let topic_id = uuid::Uuid::new_v4();
+    assert!(
+        catalog
+            .bind_stream_topic(stream.id, topic_id, None)
+            .await
+            .is_err()
+    );
+    catalog
+        .bind_stream_topic(stream.id, topic_id, Some(topic_id))
+        .await
+        .unwrap();
     let adopted: (Option<i64>, i64) = sqlx::query_as(
         "SELECT stream_table_id,next_offset FROM ingest_offsets WHERE hypertable_id=$1",
     )

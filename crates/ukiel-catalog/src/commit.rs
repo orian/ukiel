@@ -4,7 +4,7 @@ use ukiel_core::{
 };
 
 use crate::CompactionLease;
-use crate::offsets::OffsetRange;
+use crate::offsets::{OffsetRange, StreamBinding};
 use crate::{CatalogError, PostgresCatalog};
 
 /// What the catalog knows about one operation. There is no third answer: a
@@ -34,7 +34,7 @@ impl PostgresCatalog {
         op: CommitOp,
         identity: Option<&OperationIdentity>,
     ) -> Result<CommitResult, CatalogError> {
-        self.commit_inner(hypertable_id, op, identity, &[], None)
+        self.commit_inner(hypertable_id, op, identity, &[], None, None)
             .await
     }
 
@@ -54,8 +54,32 @@ impl PostgresCatalog {
         offsets: &[OffsetRange],
         identity: &OperationIdentity,
     ) -> Result<CommitResult, CatalogError> {
-        self.commit_inner(hypertable_id, op, Some(identity), offsets, None)
+        self.commit_inner(hypertable_id, op, Some(identity), offsets, None, None)
             .await
+    }
+
+    pub async fn commit_pipeline_with_offsets(
+        &self,
+        hypertable_id: HypertableId,
+        op: CommitOp,
+        offsets: &[OffsetRange],
+        identity: &OperationIdentity,
+        binding: StreamBinding,
+    ) -> Result<CommitResult, CatalogError> {
+        if !matches!(op, CommitOp::Add { .. }) {
+            return Err(CatalogError::InvalidPipeline(
+                "pipeline ingestion requires ADD".into(),
+            ));
+        }
+        self.commit_inner(
+            hypertable_id,
+            op,
+            Some(identity),
+            offsets,
+            None,
+            Some(binding),
+        )
+        .await
     }
 
     /// A compaction REPLACE fenced by the partition lease the worker has held
@@ -93,6 +117,7 @@ impl PostgresCatalog {
             Some(identity),
             &[],
             Some(lease),
+            None,
         )
         .await
     }
@@ -130,13 +155,14 @@ impl PostgresCatalog {
         identity: Option<&OperationIdentity>,
         offsets: &[OffsetRange],
         lease: Option<&CompactionLease>,
+        binding: Option<StreamBinding>,
     ) -> Result<CommitResult, CatalogError> {
         // Time the whole transaction — success, conflict, or offset-race all
         // cost latency (metrics P1). `kind` captured before `op` is moved.
         let kind = op.kind();
         let started = std::time::Instant::now();
         let result = self
-            .commit_txn(hypertable_id, op, identity, offsets, lease)
+            .commit_txn(hypertable_id, op, identity, offsets, lease, binding)
             .await;
         metrics::histogram!("catalog_commit_duration_seconds", "kind" => kind)
             .record(started.elapsed().as_secs_f64());
@@ -167,6 +193,7 @@ impl PostgresCatalog {
         identity: Option<&OperationIdentity>,
         offsets: &[OffsetRange],
         lease: Option<&CompactionLease>,
+        binding: Option<StreamBinding>,
     ) -> Result<CommitResult, CatalogError> {
         // An identity is scoped to its hypertable. One that travels between
         // tables is not an identity, and it would make the catalog's uniqueness
@@ -211,6 +238,30 @@ impl PostgresCatalog {
             fence_lease(&mut tx, hypertable_id, lease, &op).await?;
         }
 
+        if let Some(binding) = binding {
+            if let Some(identity) = identity
+                && let Some(existing) = lookup_in_tx(&mut tx, identity).await?
+            {
+                return Ok(CommitResult::AlreadyApplied(existing));
+            }
+            let (topic, topic_id): (String, Option<uuid::Uuid>) =
+                sqlx::query_as("SELECT topic,topic_id FROM stream_tables WHERE id=$1 FOR SHARE")
+                    .bind(binding.stream_table_id.0)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        CatalogError::NotFound(format!("stream table {}", binding.stream_table_id))
+                    })?;
+            if topic_id != Some(binding.topic_id)
+                || binding.topic_id.is_nil()
+                || offsets.is_empty()
+                || offsets.iter().any(|range| range.topic != topic)
+            {
+                return Err(CatalogError::InvalidPipeline(
+                    "pipeline offsets do not match the bound topic generation".into(),
+                ));
+            }
+        }
         let inserted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO commits (hypertable_id, kind, idempotency_key, operation_fingerprint)
              VALUES ($1, $2, $3, $4)
@@ -268,17 +319,19 @@ impl PostgresCatalog {
             // overlaps an already-consumed range, which is a duplicate ingest
             // worker — an OffsetRace, not a retry.
             let affected = sqlx::query(
-                "INSERT INTO ingest_offsets (hypertable_id, topic, kafka_partition, next_offset)
-                 VALUES ($1, $2, $3, $4)
+                "INSERT INTO ingest_offsets (hypertable_id, topic, kafka_partition, next_offset,stream_table_id)
+                 VALUES ($1, $2, $3, $4, $6)
                  ON CONFLICT (hypertable_id, topic, kafka_partition)
                  DO UPDATE SET next_offset = EXCLUDED.next_offset, updated_at = now()
-                 WHERE ingest_offsets.next_offset <= $5",
+                 WHERE ingest_offsets.next_offset <= $5
+                   AND ingest_offsets.stream_table_id IS NOT DISTINCT FROM $6",
             )
             .bind(hypertable_id.0)
             .bind(&range.topic)
             .bind(range.partition)
             .bind(range.last + 1)
             .bind(range.first)
+            .bind(binding.map(|b| b.stream_table_id.0))
             .execute(&mut *tx)
             .await?
             .rows_affected();

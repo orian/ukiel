@@ -19,6 +19,21 @@ async fn full_stack_ingest_mv_and_query_over_http() {
         kafka.get_host_port_ipv4(KAFKA_PORT).await.unwrap()
     );
 
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    let admin: AdminClient<_> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    let topics = admin
+        .create_topics(
+            &[NewTopic::new("events", 1, TopicReplication::Fixed(1))
+                .set("message.timestamp.type", "LogAppendTime")],
+            &AdminOptions::new().operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await
+        .unwrap();
+    assert!(topics.into_iter().all(|r| r.is_ok()));
+
     let config_toml = format!(
         r#"
         roles = ["ingest", "mv", "query", "compactor", "gc"]
@@ -33,15 +48,13 @@ async fn full_stack_ingest_mv_and_query_over_http() {
         group_id = "ukield-test"
         flush_interval_ms = 500
         max_buffer_rows = 10000
-        max_event_age_days = 30000
+        pipelines = ["events_ingest_v1"]
         [mv]
         pipelines = ["event_counts_v1"]
         poll_interval_ms = 50
 
         [[tables]]
         name = "events"
-        topic = "events"
-        ts_column = "ts"
         packing_key = "tenant_id"
         sort_key = ["tenant_id", "ts"]
         partition_columns = ["day"]
@@ -58,7 +71,6 @@ async fn full_stack_ingest_mv_and_query_over_http() {
 
         [[tables]]
         name = "event_counts"
-        ts_column = "ts"
         packing_key = "tenant_id"
         sort_key = ["tenant_id", "ts"]
         namespaces = [7]
@@ -76,6 +88,29 @@ async fn full_stack_ingest_mv_and_query_over_http() {
         type = "timestamp_ms"
         nullable = false
         default = "now()"
+
+        [[stream_tables]]
+        name = "raw_events"
+        topic = "events"
+        [[stream_tables.columns]]
+        name = "tenant_id"
+        type = "int64"
+        nullable = false
+        [[stream_tables.columns]]
+        name = "ts"
+        type = "timestamp_ms"
+        nullable = false
+        [[stream_tables.columns]]
+        name = "payload"
+        type = "utf8"
+
+        [[pipelines]]
+        name = "events_ingest_v1"
+        source_kind = "kafka"
+        source = "raw_events"
+        target = "events"
+        sql = "SELECT tenant_id, ts, payload, to_char(to_timestamp_millis(ts), '%Y-%m-%d') AS day FROM raw_events"
+        event_time_column = "ts"
 
         [[pipelines]]
         name = "event_counts_v1"

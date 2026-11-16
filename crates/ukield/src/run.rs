@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 use ukiel_catalog::PostgresCatalog;
 use ukiel_compactor::compactor::{Compactor, CompactorConfig};
 use ukiel_gc::{Gc, GcConfig};
-use ukiel_ingest::config::{IngestConfig, TableRoute};
 use ukiel_ingest::consumer::IngestWorker;
 use ukiel_query::cache::{CacheConfig, CachingObjectStore};
 use ukiel_query::metadata_cache::ParquetMetadataCache;
@@ -289,18 +288,36 @@ pub async fn run_with_catalog(
     .await?;
 
     supervisor::with_catalog_recovery(
+        "bootstrapping stream tables",
+        &catalog,
+        &health,
+        &startup,
+        &policy,
+        &shutdown,
+        || crate::bootstrap::apply_stream_tables(&catalog, &cfg.stream_tables),
+    )
+    .await?;
+
+    supervisor::with_catalog_recovery(
         "bootstrapping pipelines",
         &catalog,
         &health,
         &startup,
         &policy,
         &shutdown,
-        || {
-            crate::bootstrap::apply_pipelines(
-                &catalog,
-                &cfg.pipelines,
-                cfg.mv.worker_config().limits,
-            )
+        || async {
+            for pipeline in &cfg.pipelines {
+                let limits = match pipeline.source_kind {
+                    ukiel_core::EndpointKind::Kafka => cfg
+                        .ingest
+                        .worker_config(&cfg.stream_tables)
+                        .execution_limits(),
+                    ukiel_core::EndpointKind::Parquet => cfg.mv.worker_config().limits,
+                };
+                crate::bootstrap::apply_pipelines(&catalog, std::slice::from_ref(pipeline), limits)
+                    .await?;
+            }
+            Ok::<(), anyhow::Error>(())
         },
     )
     .await?;
@@ -351,52 +368,25 @@ pub async fn run_with_catalog(
     }
 
     if cfg.roles.contains(&Role::Ingest) {
-        let routes: Vec<TableRoute> = cfg
-            .tables
-            .iter()
-            .filter_map(|t| {
-                t.topic.as_ref().map(|topic| TableRoute {
-                    topic: topic.clone(),
-                    hypertable: t.name.clone(),
-                    ts_column: t.ts_column.clone(),
-                })
-            })
-            .collect();
-        if routes.is_empty() {
-            tracing::warn!("ingest role enabled but no [[tables]] declares a topic");
-        } else {
-            let ingest_cfg = IngestConfig {
-                brokers: cfg.ingest.brokers.clone(),
-                group_id: cfg.ingest.group_id.clone(),
-                flush_interval_ms: cfg.ingest.flush_interval_ms,
-                max_buffer_rows: cfg.ingest.max_buffer_rows,
-                l0_slowdown_parts: cfg.ingest.l0_slowdown_parts,
-                l0_stop_parts: cfg.ingest.l0_stop_parts,
-                warn_partitions_per_flush: cfg.ingest.warn_partitions_per_flush,
-                max_event_age_days: cfg.ingest.max_event_age_days,
-                max_event_future_secs: cfg.ingest.max_event_future_secs,
-                tables: routes,
-                ready: Some(ready_signal(&health, Role::Ingest)),
-            };
-            // Rebuilt from scratch on every attempt — a fresh consumer, empty
-            // buffers, and offsets reloaded from the catalog. Nothing a dropped
-            // worker was holding is allowed to survive into the next one.
-            let (catalog, store, token) = (catalog.clone(), store.clone(), shutdown.clone());
-            let build = move || -> supervisor::RoleRun<'static, ukiel_ingest::IngestError> {
-                let worker = IngestWorker::new(catalog.clone(), store.clone(), ingest_cfg.clone());
-                let token = token.clone();
-                Box::pin(async move { worker.run(token).await })
-            };
-            spawn_supervised(
-                &mut tasks,
-                Role::Ingest,
-                build,
-                &catalog_for_roles,
-                &health,
-                &policy,
-                &shutdown,
-            );
-        }
+        let mut ingest_cfg = cfg.ingest.worker_config(&cfg.stream_tables);
+        ingest_cfg.ready = Some(ready_signal(&health, Role::Ingest));
+        // Every recovery resolves the explicit selection and reloads offsets.
+        // Never capture catalog definitions or a physical plan across attempts.
+        let (catalog, store, token) = (catalog.clone(), store.clone(), shutdown.clone());
+        let build = move || -> supervisor::RoleRun<'static, ukiel_ingest::IngestError> {
+            let worker = IngestWorker::new(catalog.clone(), store.clone(), ingest_cfg.clone());
+            let token = token.clone();
+            Box::pin(async move { worker.run(token).await })
+        };
+        spawn_supervised(
+            &mut tasks,
+            Role::Ingest,
+            build,
+            &catalog_for_roles,
+            &health,
+            &policy,
+            &shutdown,
+        );
     }
 
     if cfg.roles.contains(&Role::Compactor) {

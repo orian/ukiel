@@ -61,6 +61,7 @@ cache_dir = "" # non-empty = local disk cache (read-through + write-through prew
 statement_timeout_secs = 300 # must be < gc.tombstone_grace_secs (issue 0002)
 
 [ingest]
+pipelines = ["events_ingest_v1"]
 brokers = "127.0.0.1:9092"
 group_id = "ukield"
 flush_interval_ms = 2000 # demo-friendly freshness; production default 10000
@@ -68,8 +69,11 @@ max_buffer_rows = 100000
 l0_slowdown_parts = 30        # halve flush rate when a partition holds this many live L0 files
 l0_stop_parts = 200           # stop flushing (memory valve at 2x max_buffer_rows)
 warn_partitions_per_flush = 64 # backfill fan-out warning threshold
-max_event_age_days = 3650    # skip events older than this (raise for backfills)
-max_event_future_secs = 3600 # skip events from the future (unit-bug detector)
+# SQL execution limits (bytes and rows per attempt):
+input_bytes = 67108864
+output_bytes = 67108864
+output_rows = 1000000
+operator_memory_bytes = 134217728
 
 # [mv]
 # pipelines = ["event_counts_v1"]  # immutable [[pipelines]] definitions, explicitly selected
@@ -108,12 +112,11 @@ cache_walk_every = 10  # run the (expensive) cache-dir byte walk every Nth tick
 # process then logs a startup warning that its metrics have no endpoint.
 # metrics_listen = "127.0.0.1:9187"
 
-# Tables are bootstrapped idempotently at startup. `topic`/`ts_column` are the
-# pre-pipelines routing config (see docs/notes/2026-07-06-pipelines.md).
+# Tables and pipeline definitions are bootstrapped idempotently at startup.
+# Provision Kafka topics externally with message.timestamp.type=LogAppendTime.
+# Migration and operator guidance: docs/notes/2026-10-26-kafka-sql-pipelines.md.
 [[tables]]
 name = "events"
-topic = "events"
-ts_column = "ts"
 packing_key = "tenant_id"
 sort_key = ["tenant_id", "ts"]
 partition_columns = ["day"]
@@ -133,3 +136,37 @@ type = "timestamp_ms"
 [[tables.columns]]
 name = "payload"
 type = "utf8"
+
+[[stream_tables]]
+name = "raw_events"
+topic = "events"
+
+[[stream_tables.columns]]
+name = "tenant_id"
+type = "int64"
+nullable = false
+
+[[stream_tables.columns]]
+name = "ts"
+type = "timestamp_ms"
+nullable = false
+
+[[stream_tables.columns]]
+name = "payload"
+type = "utf8"
+
+[[pipelines]]
+name = "events_ingest_v1"
+source_kind = "kafka"
+source = "raw_events"
+target = "events"
+event_time_column = "ts"
+error_policy = "stall"
+sql = """
+SELECT tenant_id, ts, payload,
+       to_char(to_timestamp_millis(ts), '%Y-%m-%d') AS day
+FROM raw_events
+WHERE CAST(ts AS DECIMAL(38,0)) BETWEEN
+      CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) - 315360000000
+  AND CAST(__ukiel_kafka_append_time_ms AS DECIMAL(38,0)) + 3600000
+"""

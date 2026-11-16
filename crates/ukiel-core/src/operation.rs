@@ -90,6 +90,15 @@ pub struct MvIntent {
     pub transformation_version: u32,
 }
 
+/// One bounded flush under an immutable Kafka SQL definition. Output values,
+/// paths, empty/skip outcomes and attempt clocks never enter its identity.
+#[derive(Debug, Clone, Copy)]
+pub struct PipelineIngestIntent<'a> {
+    pub pipeline_id: PipelineId,
+    pub ranges: &'a [IngestRange],
+    pub transformation_version: u32,
+}
+
 /// Everything that makes one compaction merge the transformation it is. Output
 /// `PartMeta` is *not* here: paths, sizes and statistics are properties of the
 /// attempt, and two attempts at the same intent legitimately differ in all three.
@@ -129,6 +138,12 @@ pub enum OperationError {
     DuplicateInputPart(i64),
     #[error("operation has no offset ranges")]
     NoOffsetRanges,
+    #[error("invalid Kafka position {partition}: {first}..={last}")]
+    InvalidKafkaPosition {
+        partition: i32,
+        first: i64,
+        last: i64,
+    },
     #[error("offset range has an empty topic")]
     EmptyTopic,
     #[error("offset range {topic}/{partition} is inverted: {first}..={last}")]
@@ -346,6 +361,37 @@ fn hex(bytes: &[u8; 32]) -> String {
 }
 
 impl OperationIdentity {
+    pub fn pipeline_ingest(
+        target: HypertableId,
+        intent: PipelineIngestIntent<'_>,
+    ) -> Result<Self, OperationError> {
+        if intent.pipeline_id.0 <= 0 {
+            return Err(OperationError::InvalidId {
+                field: "pipeline_id",
+                value: intent.pipeline_id.0,
+            });
+        }
+        if let Some(range) = intent
+            .ranges
+            .iter()
+            .find(|r| r.partition < 0 || r.first < 0 || r.last == i64::MAX)
+        {
+            return Err(OperationError::InvalidKafkaPosition {
+                partition: range.partition,
+                first: range.first,
+                last: range.last,
+            });
+        }
+        let ranges = canonical_ranges(intent.ranges)?;
+        finish(target, "ingest", 2, |c| {
+            c.int(i64::from(intent.transformation_version));
+            c.int(intent.pipeline_id.0);
+            c.list(&ranges, |c, r| {
+                c.str(&r.topic).int(i64::from(r.partition));
+                c.int(r.first).int(r.last);
+            });
+        })
+    }
     /// Identifies processing of one source ADD by one immutable pipeline.
     /// Retrying may compute different rows (including clock/random values),
     /// but only the first committed outcome is published. Existing ingest v1
@@ -464,6 +510,124 @@ impl OperationIdentity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pipeline_ingest_v2_has_pinned_source_identity_and_preserves_v1() {
+        use super::*;
+        let ranges = vec![
+            IngestRange {
+                topic: "events".into(),
+                partition: 1,
+                first: 5,
+                last: 9,
+            },
+            IngestRange {
+                topic: "events".into(),
+                partition: 0,
+                first: 0,
+                last: 4,
+            },
+        ];
+        let intent = PipelineIngestIntent {
+            pipeline_id: PipelineId(7),
+            ranges: &ranges,
+            transformation_version: 1,
+        };
+        let a = OperationIdentity::pipeline_ingest(HypertableId(3), intent).unwrap();
+        let mut reversed = ranges.clone();
+        reversed.reverse();
+        assert_eq!(
+            a,
+            OperationIdentity::pipeline_ingest(
+                HypertableId(3),
+                PipelineIngestIntent {
+                    ranges: &reversed,
+                    ..intent
+                }
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            a,
+            OperationIdentity::ingest(HypertableId(3), &ranges, 1).unwrap()
+        );
+        assert_ne!(
+            a,
+            OperationIdentity::pipeline_ingest(
+                HypertableId(3),
+                PipelineIngestIntent {
+                    pipeline_id: PipelineId(8),
+                    ..intent
+                }
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            a,
+            OperationIdentity::pipeline_ingest(HypertableId(4), intent).unwrap()
+        );
+        assert_ne!(
+            a,
+            OperationIdentity::pipeline_ingest(
+                HypertableId(3),
+                PipelineIngestIntent {
+                    transformation_version: 2,
+                    ..intent
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            a.key(),
+            "ukiel/ingest/v2/384e4d8970c6a2f9389c319e65bc95f9634048da2a59c76555f9bbad1095178a"
+        );
+    }
+
+    #[test]
+    fn pipeline_ingest_rejects_invalid_positions_and_empty_or_overlapping_ranges() {
+        use super::*;
+        let good = IngestRange {
+            topic: "events".into(),
+            partition: 0,
+            first: 0,
+            last: 4,
+        };
+        let make = |ranges: &[IngestRange]| {
+            OperationIdentity::pipeline_ingest(
+                HypertableId(3),
+                PipelineIngestIntent {
+                    pipeline_id: PipelineId(7),
+                    ranges,
+                    transformation_version: 1,
+                },
+            )
+        };
+        assert!(make(&[]).is_err());
+        assert!(make(&[good.clone(), good.clone()]).is_err());
+        for bad in [
+            IngestRange {
+                partition: -1,
+                ..good.clone()
+            },
+            IngestRange {
+                first: -1,
+                ..good.clone()
+            },
+            IngestRange {
+                last: i64::MAX,
+                ..good.clone()
+            },
+            IngestRange {
+                first: 9,
+                ..good.clone()
+            },
+            IngestRange {
+                topic: String::new(),
+                ..good
+            },
+        ] {
+            assert!(make(&[bad]).is_err());
+        }
+    }
     use super::*;
 
     #[test]

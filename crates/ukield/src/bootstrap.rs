@@ -5,37 +5,72 @@ use anyhow::Context;
 use ukiel_catalog::{CatalogError, PostgresCatalog};
 use ukiel_core::{NamespaceId, Placement};
 
-use crate::config::{MvPipelineConfig, TableConfig};
+use crate::config::{PipelineConfig, StreamTableConfig, TableConfig};
+
+pub async fn apply_stream_tables(
+    catalog: &PostgresCatalog,
+    streams: &[StreamTableConfig],
+) -> anyhow::Result<()> {
+    for stream in streams {
+        let def = stream.definition();
+        ukiel_ingest::schema::input_schema(&def.schema)?;
+        let found = catalog.ensure_stream_table(&def).await?;
+        if let (Some(expected), Some(bound)) = (stream.topic_id, found.topic_id)
+            && expected != bound
+        {
+            anyhow::bail!(
+                "stream {} topic_id differs from its bound generation",
+                stream.name
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Bootstrap definitions without acquiring a consumer cursor. Only an
 /// explicitly selected worker registers a GC fence.
 pub async fn apply_pipelines(
     catalog: &PostgresCatalog,
-    pipelines: &[MvPipelineConfig],
+    pipelines: &[PipelineConfig],
     limits: ukiel_pipeline::ExecutionLimits,
 ) -> anyhow::Result<()> {
     for pipeline in pipelines {
-        let source = catalog.get_hypertable(&pipeline.source).await?;
         let target = catalog.get_hypertable(&pipeline.target).await?;
-        ukiel_expr::validate_table_schema(&source.table_schema)?;
         ukiel_expr::validate_table_schema(&target.table_schema)?;
-        let schema = std::sync::Arc::new(
-            ukiel_core::TableColumns::parse(&source.table_schema)?.query_schema(),
-        );
+        let (source, schema) = match pipeline.source_kind {
+            ukiel_core::EndpointKind::Parquet => {
+                let table = catalog.get_hypertable(&pipeline.source).await?;
+                ukiel_expr::validate_table_schema(&table.table_schema)?;
+                let schema = std::sync::Arc::new(
+                    ukiel_core::TableColumns::parse(&table.table_schema)?.query_schema(),
+                );
+                (ukiel_core::Endpoint::Parquet(table.id), schema)
+            }
+            ukiel_core::EndpointKind::Kafka => {
+                let stream = catalog.get_stream_table(&pipeline.source).await?;
+                (
+                    ukiel_core::Endpoint::Kafka(stream.id),
+                    ukiel_ingest::schema::input_schema(&stream.definition.schema)?,
+                )
+            }
+        };
         let prepared =
-            ukiel_pipeline::prepare_pipeline(&source.name, &pipeline.sql, schema, limits)
+            ukiel_pipeline::prepare_pipeline(&pipeline.source, &pipeline.sql, schema, limits)
                 .await
                 .with_context(|| format!("preparing pipeline '{}'", pipeline.name))?;
         ukiel_write::validate_output_schema(prepared.output_schema().as_ref(), &target)?;
+        if let Some(column) = &pipeline.event_time_column {
+            prepared.output_schema().index_of(column)?;
+        }
         catalog
             .ensure_pipeline(&ukiel_core::PipelineDefinition {
                 name: pipeline.name.clone(),
-                source: ukiel_core::Endpoint::Parquet(source.id),
+                source,
                 target: target.id,
                 sql: pipeline.sql.clone(),
-                delivery: ukiel_core::Delivery::ExactlyOnce,
+                delivery: pipeline.delivery,
                 error_policy: pipeline.error_policy,
-                event_time_column: None,
+                event_time_column: pipeline.event_time_column.clone(),
             })
             .await?;
     }
@@ -51,17 +86,12 @@ pub async fn apply(catalog: &PostgresCatalog, tables: &[TableConfig]) -> anyhow:
         // Sort-order invariants (plan 27), re-checked on every boot so a config
         // that predates the validation fails fast rather than silently letting
         // ingest write files the query provider's declared ordering doesn't
-        // match. Covers the ts_column rule the catalog can't (ts lives here).
+        // match. Pipeline SQL controls event time independently of file ordering.
         let physical = ukiel_core::TableColumns::parse(&schema)
             .with_context(|| format!("parsing schema for table '{}'", table.name))?
             .physical_schema();
-        ukiel_core::validate_sort_key(
-            &physical,
-            &table.sort_key,
-            &table.packing_key,
-            Some(&table.ts_column),
-        )
-        .with_context(|| format!("invalid sort_key for table '{}'", table.name))?;
+        ukiel_core::validate_sort_key(&physical, &table.sort_key, &table.packing_key, None)
+            .with_context(|| format!("invalid sort_key for table '{}'", table.name))?;
 
         let hypertable = match catalog.get_hypertable(&table.name).await {
             Ok(existing) => {

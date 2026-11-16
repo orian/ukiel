@@ -45,6 +45,65 @@ fn input() -> RecordBatch {
 }
 
 #[test]
+fn sql_partition_values_can_be_metadata_without_changing_physical_schema() {
+    use arrow::array::StringArray;
+    let mut target = target();
+    target.table_schema["fields"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f["name"] != "day");
+    let batch = RecordBatch::try_from_iter([
+        (
+            "tenant_id",
+            Arc::new(Int64Array::from(vec![2, 1, 3])) as arrow::array::ArrayRef,
+        ),
+        (
+            "day",
+            Arc::new(StringArray::from(vec![
+                "2026-10-26",
+                "2026-10-27",
+                "2026-10-26",
+            ])) as arrow::array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    validate_output_schema(batch.schema().as_ref(), &target).unwrap();
+    let items = batches_to_l0_items(&[batch], &target, 1024 * 1024).unwrap();
+    assert_eq!(items.len(), 2);
+    let mut rows = 0;
+    for item in items {
+        assert!(matches!(
+            item.partition_values["day"].as_str(),
+            Some("2026-10-26" | "2026-10-27")
+        ));
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(item.part.bytes)).unwrap();
+        assert!(
+            reader.schema().index_of("day").is_err(),
+            "metadata-only partition values must not alter the target's stored columns"
+        );
+        rows += reader
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum::<usize>();
+    }
+    assert_eq!(rows, 3);
+    let unknown = Schema::new(vec![
+        Field::new("tenant_id", DataType::Int64, false),
+        Field::new("unknown", DataType::Utf8, true),
+    ]);
+    assert!(validate_output_schema(&unknown, &target).is_err());
+    assert!(
+        validate_output_schema(
+            &Schema::new(vec![Field::new("tenant_id", DataType::Int64, false)]),
+            &target
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn partitions_sorts_and_materializes_nonnullable_clock_defaults_into_parquet() {
     let before = SystemTime::now()
         .duration_since(UNIX_EPOCH)

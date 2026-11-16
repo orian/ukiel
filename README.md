@@ -151,10 +151,12 @@ endpoint: `SELECT table_name FROM information_schema.tables`.
   part listing, ordered change feed. The catalog is tenancy-agnostic:
   logical tables live in namespaces, parts cover packing-key ranges;
   multitenancy is a deployment mapping (namespace = tenant).
-- `crates/ukiel-ingest` — Kafka → sorted ZSTD Parquet L0 files → catalog
-  commits. Exactly-once: Kafka offsets are stored in the catalog in the same
+- `crates/ukiel-ingest` — explicitly selected catalog SQL pipelines from Kafka
+  JSON streams → sorted ZSTD Parquet L0 files → catalog commits. Exactly-once: Kafka offsets are stored in the catalog in the same
   transaction as the part commit; workers resume from catalog offsets and
-  never commit Kafka group offsets.
+  never commit Kafka group offsets. Physical topic UUIDs detect recreation;
+  SQL defines filters and partition values. Configuration and migration:
+  [Kafka SQL pipelines](docs/notes/2026-10-26-kafka-sql-pipelines.md).
 - `crates/ukiel-query` — DataFusion query serving: catalog-planned Parquet
   scans (no object-store listings; range stats + exact packing-key bitmaps +
   row-group key spans prune before any I/O), namespace isolation injected

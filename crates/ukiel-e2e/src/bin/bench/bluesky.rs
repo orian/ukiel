@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use ukiel_compactor::compactor::{Compactor, CompactorConfig};
 use ukiel_core::{HypertableId, NamespaceId};
 use ukiel_e2e::Stack;
-use ukiel_ingest::config::{IngestConfig, TableRoute};
+use ukiel_ingest::config::IngestConfig;
 use ukiel_ingest::consumer::IngestWorker;
 
 use crate::hits::TenantCount;
@@ -366,14 +366,8 @@ pub async fn run(
         l0_slowdown_parts: ukiel_ingest::config::defaults::L0_SLOWDOWN_PARTS,
         l0_stop_parts: ukiel_ingest::config::defaults::L0_STOP_PARTS,
         warn_partitions_per_flush: ukiel_ingest::config::defaults::WARN_PARTITIONS_PER_FLUSH,
-        max_event_age_days: 30_000, // historical dataset
-        max_event_future_secs: 3600,
-        tables: vec![TableRoute {
-            topic: topic.clone(),
-            hypertable: "bsky".to_string(),
-            ts_column: "ts".to_string(),
-        }],
-        ready: None,
+        pipelines: vec![stack.configure_ingest(ht, &topic, "ts").await],
+        ..IngestConfig::default()
     };
     let ingest_worker = IngestWorker::new(stack.catalog.clone(), stack.store.clone(), ingest_cfg);
     let ingest_token = CancellationToken::new();

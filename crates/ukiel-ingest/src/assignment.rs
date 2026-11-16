@@ -44,9 +44,9 @@ pub struct PartitionStart {
 /// assignment is deterministic and tests are stable.
 ///
 /// `existing` are the topic's partition ids from cluster metadata; `stored`
-/// are the `ingest_offsets` positions for this `(hypertable, topic)`. A stored
-/// offset for a partition that no longer exists is ignored — we only assign
-/// partitions the cluster still reports.
+/// are the edge-scoped catalog offsets for this stream and target. The caller
+/// validates topic identity and rejects vanished saved partitions before calling
+/// this pure projection; only existing, owned partitions are assigned.
 pub fn desired_assignment(
     existing: &[i32],
     ownership: &Ownership,

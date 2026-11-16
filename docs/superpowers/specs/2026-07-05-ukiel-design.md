@@ -77,9 +77,15 @@ The logical table answers "what does this client's name refer to, and what slice
 
 Ingest workers own Kafka partition subsets; buffer rows per (hypertable, day); flush every ~10s (per-table knob) as sorted, ZSTD Parquet L0 files; then commit to the catalog. **Exactly-once via catalog-anchored offsets**: Kafka offsets are stored in `ingest_offsets` in the *same transaction* as the part commit, workers seek Kafka from catalog offsets on startup, and Kafka consumer-group offsets are never committed — so a crash anywhere replays from exactly the right position. (Commit idempotency keys exist as a secondary mechanism for other writers.) Poison messages are skipped while their offsets still advance. Read-your-writes = data visible at next commit (~flush interval).
 
-**Backfills & migrations.** Customers migrating from other systems arrive with years of history — this is a first-class flow, not an exception, and every ingest guardrail must have a per-stream escape hatch rather than a server-wide toggle. The event-time bounds (issue 0004 / plan 19) are deliberately asymmetric for this reason: the *future* bound is hard (nothing legitimate is from the future — it only catches unit bugs), while the *past* bound is a server default that a backfill table overrides (`max_event_age_days = 0` = unbounded), so migration history is never silently dropped and lifting the window for one table doesn't open it for all. Downstream, backfill behavior is already by-design: writes to cold partitions reopen them (the finalization quiet-check fails, the ladder resumes, the partition re-finalizes when the backfill completes), the plan-18 partition-spread warning firing during a migration is expected, and ingest backpressure paces the backfill against compaction automatically. Once pipelines land (plan 8), a migration becomes its own kafka→parquet pipeline with its own bounds, transform, and pacing — per-stream properties, which is the endgame shape.
-
-The bounds themselves are **boundary policy, not an engine concept** — pre-pipelines scaffolding, like `TableRoute` itself. `max_event_age_days` / `max_event_future_secs` hardcode epoch-ms and wall-clock windows into ingest config only because there is no per-stream expression language yet; when plan 8 replaces routes with pipelines, validation dissolves into ordinary pipeline predicates (`WHERE`/quarantine rules over any column) and these knobs are deleted, not ported. This keeps the time-agnostic-core invariant (see "Catalog data model"): the engine validates whatever the stream's expression says, and never learns what a timestamp is.
+**Backfills & migrations.** Event-time bounds are boundary policy expressed in
+immutable Kafka pipeline SQL. A backfill selects its own historical-data
+predicate; the storage engine has no clock/window policy. Broker append time is
+available as `__ukiel_kafka_append_time_ms`; decimal arithmetic avoids overflow
+for malformed epoch values. The old `max_event_age_days` and
+`max_event_future_secs` settings and table routes have been removed.
+Writes to cold partitions reopen them, partition-spread warnings expose backfill
+fan-out, and L0 backpressure paces publication against compaction. See the
+[Kafka pipeline rollout](../../notes/2026-10-26-kafka-sql-pipelines.md).
 
 ### Query path
 
@@ -171,7 +177,8 @@ capability:
   definitions and the opt-in `mv` daemon role implement Parquet-to-Parquet SQL
   with one first-committed outcome per source ADD. See
   [MV configuration and operations](../../notes/2026-10-22-materialized-views.md).
-  Kafka-to-Parquet SQL routing remains planned; existing ingest uses TableRoute.
+  Kafka-to-Parquet SQL routing is implemented through immutable catalog pipelines;
+  explicit worker selections replace table routes.
 - Ingest backpressure on live-L0 pressure (slowdown / stop / 2× memory
   valve, exactly-once-safe) and the partition-spread backfill warning.
 
@@ -295,13 +302,11 @@ GC hygiene.
   range.first`); a second writer on the same topic gets a loud
   `CatalogError::OffsetRace` and the commit rolls back instead of duplicating
   data. True horizontal ingest (partition-subset leases) remains future work.
-- **Unbounded event time** — *resolved (plan 19, issue 0004)*: ingest bounds
-  event time in `buffer_message` with **asymmetric** semantics — the future
-  bound is hard (garbage by definition), the past bound is a server default
-  (`max_event_age_days`) overridable per table (`0` = unbounded) so customer
-  migrations carrying decades-old history are never silently dropped (see
-  "Backfills & migrations"). Out-of-window rows are skipped like poison and the
-  permanent `"unknown"` day is gone.
+- **Event-time boundary policy** — *resolved through pipeline SQL (plan 8)*:
+  explicit broker-relative predicates replace the old age/future knobs. Source
+  schemas define required fields; SQL defines filtering and derived partition
+  metadata. The example uses overflow-safe decimal comparisons and a ten-year
+  past window; a backfill supplies its own predicate.
 - **Level ladder & size-targeted placement** — *implemented (plan 17,
   `docs/notes/2026-07-06-lsm-hierarchy.md`)*: fanout ladder over runs,
   cold-partition finalization, `target_file_bytes` placement. Superseded the

@@ -3,9 +3,8 @@
 The opt-in `mv` role runs immutable Parquet-to-Parquet SQL pipelines. It reads
 one source ADD commit, executes SQL once across all its files and Arrow batches,
 writes sorted L0 Parquet files through the shared writer, publishes one target
-ADD, and then advances its durable source cursor. Kafka ingestion continues to
-use the existing `[[tables]].topic` routes; Kafka SQL pipelines are separate
-unfinished work in [Plan 8](../superpowers/plans/2026-07-07-ukiel-pipelines.md).
+ADD, and then advances its durable source cursor. Kafka ingestion also uses
+immutable SQL pipelines; see [Kafka configuration and rollout](2026-10-26-kafka-sql-pipelines.md).
 
 ## Configuration
 
@@ -13,6 +12,10 @@ Add `"mv"` to the process's `roles` and select the pipeline names explicitly:
 
 ```toml
 roles = ["ingest", "mv", "query", "compactor", "gc"]
+
+# Existing Kafka stream/SQL definitions must also be bootstrapped.
+[ingest]
+pipelines = ["events_ingest_v1"]
 
 [mv]
 pipelines = ["event_counts_v1"]
@@ -25,7 +28,6 @@ operator_memory_bytes = 134217728
 # Alongside an existing "events" source with tenant_id and ts columns:
 [[tables]]
 name = "event_counts"
-ts_column = "ts"
 packing_key = "tenant_id"
 sort_key = ["tenant_id", "ts"]
 partition_columns = []
@@ -69,7 +71,8 @@ DDL/DML, and other statements are outside v1. Output can omit default,
 materialized, and nullable non-key columns; target aliases and materialized
 columns cannot be supplied by SQL. Packing, sort, and partition fields must be
 available from output or target expressions. Target partition values are taken
-from their named columns; use SQL to derive them when needed. SQL timestamps
+from their named columns; SQL can also supply declared metadata-only partition
+fields that are omitted from the physical Parquet schema. SQL timestamps
 written to `timestamp_ms` are converted to epoch milliseconds.
 
 ## Processing and replay

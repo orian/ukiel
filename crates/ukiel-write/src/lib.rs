@@ -7,13 +7,13 @@ use arrow::{
         new_null_array,
     },
     compute::{cast, concat_batches, take_record_batch},
-    datatypes::{DataType, Schema, TimeUnit},
+    datatypes::{DataType, Field, Schema, TimeUnit},
 };
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use parquet::arrow::ArrowWriter;
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
-use ukiel_catalog::{CatalogError, OffsetRange, PostgresCatalog};
+use ukiel_catalog::{CatalogError, OffsetRange, PostgresCatalog, StreamBinding};
 use ukiel_core::{
     ColumnKind, CommitOp, CommitResult, Hypertable, OperationIdentity, PartMeta, TableColumns,
     WriteOpts,
@@ -58,6 +58,11 @@ pub struct FlushItem {
 }
 
 pub enum AddCommit<'a> {
+    PipelineIngest {
+        offsets: &'a [OffsetRange],
+        identity: &'a OperationIdentity,
+        binding: StreamBinding,
+    },
     Ingest {
         offsets: &'a [OffsetRange],
         identity: &'a OperationIdentity,
@@ -86,7 +91,9 @@ impl L0Writer {
         commit: AddCommit<'_>,
     ) -> Result<CommitResult, WriteError> {
         let identity = match &commit {
-            AddCommit::Ingest { identity, .. } | AddCommit::Plain { identity } => *identity,
+            AddCommit::Ingest { identity, .. }
+            | AddCommit::PipelineIngest { identity, .. }
+            | AddCommit::Plain { identity } => *identity,
         };
         if identity.hypertable_id() != target.id {
             return Err(CatalogError::OperationHypertableMismatch {
@@ -130,6 +137,15 @@ impl L0Writer {
         }
         let op = CommitOp::Add { parts };
         Ok(match commit {
+            AddCommit::PipelineIngest {
+                offsets,
+                identity,
+                binding,
+            } => {
+                self.catalog
+                    .commit_pipeline_with_offsets(target.id, op, offsets, identity, binding)
+                    .await?
+            }
             AddCommit::Ingest { offsets, identity } => {
                 self.catalog
                     .commit_with_offsets(target.id, op, offsets, identity)
@@ -176,6 +192,10 @@ pub fn validate_output_schema(output: &Schema, target: &Hypertable) -> Result<()
         .collect();
     for field in output.fields() {
         let Some(spec) = cols.specs.iter().find(|c| &c.name == field.name()) else {
+            if partitions.contains(field.name()) {
+                partition_type(field.data_type())?;
+                continue;
+            }
             return Err(WriteError::InvalidTarget(format!(
                 "unknown output column {}",
                 field.name()
@@ -211,9 +231,34 @@ pub fn validate_output_schema(output: &Schema, target: &Hypertable) -> Result<()
     let physical = cols.physical_schema();
     ukiel_core::validate_sort_key(&physical, &target.sort_key, &target.packing_key, None)?;
     for name in required {
-        physical.index_of(name)?;
+        if physical.index_of(name).is_err() {
+            output.index_of(name)?;
+        }
     }
     Ok(())
+}
+
+fn partition_type(ty: &DataType) -> Result<DataType, WriteError> {
+    Ok(match ty {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+            DataType::Utf8
+        }
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => DataType::Int64,
+        DataType::Float32 | DataType::Float64 => DataType::Float64,
+        DataType::Boolean => DataType::Boolean,
+        _ => {
+            return Err(WriteError::InvalidTarget(format!(
+                "unsupported partition type {ty:?}; cast it to a scalar partition value in SQL"
+            )));
+        }
+    })
 }
 
 pub fn batches_to_l0_items(
@@ -221,6 +266,9 @@ pub fn batches_to_l0_items(
     target: &Hypertable,
     max_bytes: usize,
 ) -> Result<Vec<FlushItem>, WriteError> {
+    if batches.is_empty() {
+        return Ok(vec![]);
+    }
     let cols = TableColumns::parse(&target.table_schema)?;
     let schema = Arc::new(cols.physical_schema());
     // Defaults/materialized values can fill a missing non-null field. Permit
@@ -234,6 +282,27 @@ pub fn batches_to_l0_items(
         schema.metadata().clone(),
     ));
     let partitions = partition_columns(target)?;
+    // Declared partition values may be metadata-only (legacy day partitions
+    // are not physical columns). Retain those output arrays for grouping, then
+    // project them out before writing the unchanged physical target schema.
+    let output_schema = batches[0].schema();
+    let extra = partitions
+        .iter()
+        .filter(|name| schema.index_of(name).is_err())
+        .map(|name| {
+            Ok(Field::new(
+                name,
+                partition_type(output_schema.field_with_name(name)?.data_type())?,
+                true,
+            ))
+        })
+        .collect::<Result<Vec<_>, WriteError>>()?;
+    let mut group_fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+    group_fields.extend(extra.iter().cloned().map(Arc::new));
+    let group_schema = Arc::new(Schema::new_with_metadata(
+        group_fields,
+        schema.metadata().clone(),
+    ));
     let mut adapted = Vec::new();
     let mut used = 0usize;
     let mut materialized_bytes = 0usize;
@@ -274,10 +343,6 @@ pub fn batches_to_l0_items(
             RecordBatch::try_new(evaluation_schema.clone(), arrays)?,
             &cols,
         )?;
-        materialized_bytes = materialized_bytes.saturating_add(filled.get_array_memory_size());
-        if materialized_bytes > max_bytes {
-            return Err(WriteError::BudgetExceeded(max_bytes));
-        }
         for (i, field) in schema.fields().iter().enumerate() {
             if !field.is_nullable() && filled.column(i).null_count() > 0 {
                 return Err(WriteError::InvalidTarget(format!(
@@ -292,15 +357,25 @@ pub fn batches_to_l0_items(
                 "packing key contains NULL".into(),
             ));
         }
-        adapted.push(RecordBatch::try_new(
-            schema.clone(),
-            filled.columns().to_vec(),
-        )?);
+        let mut arrays = filled.columns().to_vec();
+        for field in &extra {
+            arrays.push(cast(
+                batch.column(batch.schema().index_of(field.name())?),
+                field.data_type(),
+            )?);
+        }
+        let adapted_batch = RecordBatch::try_new(group_schema.clone(), arrays)?;
+        materialized_bytes =
+            materialized_bytes.saturating_add(adapted_batch.get_array_memory_size());
+        if materialized_bytes > max_bytes {
+            return Err(WriteError::BudgetExceeded(max_bytes));
+        }
+        adapted.push(adapted_batch);
     }
     if adapted.is_empty() {
         return Ok(vec![]);
     }
-    let batch = concat_batches(&schema, &adapted)?;
+    let batch = concat_batches(&group_schema, &adapted)?;
     if batch.num_rows() > u32::MAX as usize {
         return Err(WriteError::InvalidTarget(
             "too many output rows for one write".into(),
@@ -310,7 +385,7 @@ pub fn batches_to_l0_items(
     for row in 0..batch.num_rows() {
         let mut values = Map::new();
         for name in &partitions {
-            let array = batch.column(schema.index_of(name)?);
+            let array = batch.column(group_schema.index_of(name)?);
             let value = if array.is_null(row) {
                 Value::Null
             } else {
@@ -367,10 +442,12 @@ pub fn batches_to_l0_items(
             .1
             .push(row as u32);
     }
+    let physical_indices = (0..schema.fields().len()).collect::<Vec<_>>();
     groups
         .into_values()
         .map(|(partition_values, indices)| {
-            let selected = take_record_batch(&batch, &UInt32Array::from(indices))?;
+            let selected = take_record_batch(&batch, &UInt32Array::from(indices))?
+                .project(&physical_indices)?;
             let sorted = ukiel_core::sort_batch(&selected, &target.sort_key)?;
             let opts = WriteOpts::from_columns(&cols, &target.sort_key, 0);
             let part = encode_batch(sorted, &target.packing_key, &target.sort_key, opts)?;

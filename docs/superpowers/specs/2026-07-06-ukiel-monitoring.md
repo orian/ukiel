@@ -32,12 +32,15 @@ alert traces back to an invariant or an SLO.
 
 | Metric | Type | Why |
 |---|---|---|
-| `ingest_consumer_lag{topic,partition}` | gauge | Kafka high-watermark minus catalog `next_offset` — the true backlog, computed against *our* offsets, not group offsets |
+| `ingest_consumer_lag{hypertable,topic,partition}` | gauge | Kafka high-watermark minus catalog `next_offset` — the true backlog, computed against *our* offsets, not group offsets |
 | `ingest_flush_duration_seconds` | histogram | flush = encode + upload + commit; the freshness budget |
 | `ingest_flush_rows` / `ingest_flush_bytes` | histogram | small-flush syndrome shows here before it shows in L0 counts |
 | `ingest_rows_total{hypertable}` | counter | throughput |
 | `ingest_poison_messages_total{topic}` | counter | I6; a step change means a producer broke |
-| `ingest_out_of_bounds_total{hypertable}` | counter | event-time bound skips (plan 19 / issue 0004) — dropping is by design but never silent; a spike on a *migration* table means its per-table bound override is missing |
+| `pipeline_batches_total{role,outcome}` | counter | durable ingest outcomes: committed, already_applied, or skipped; SQL filtering replaces the former hardcoded out-of-bounds metric |
+| `pipeline_batches_skipped_total{role}` | counter | configured SQL/data-error skips that committed an empty outcome; resource/config/catalog failures never become skips |
+| `pipeline_errors_total{role,policy}` | counter | SQL/data errors retaining the current source range under stall |
+| `ingest_stalled_pipelines` | gauge | pipelines retaining a failed input and accepting no more messages |
 | `ingest_commit_failures_total` | counter | commit errors (not conflicts — ADD doesn't conflict) |
 | `ingest_last_flush_event_ts_seconds{hypertable}` | gauge | max event ts of the last non-empty flush (unix secs); freshness = `time() −` this. Timestamp form on purpose: it keeps aging when ingest hangs, where a computed freshness gauge would freeze at a healthy value — the exact failure the alert exists for (I3) |
 | `ingest_backpressure_deferrals_total{hypertable}` | counter | plan-18 guardrail: flushes deferred because live L0 count crossed the slowdown/stop thresholds — nonzero means compaction is behind and ingest is self-throttling (by design) |
@@ -159,8 +162,7 @@ of query nodes; workers don't need readiness (they self-heal by replanning).
   `compactor_oldest_unfinalized_age_seconds`), GC (`catalog_pending_objects`,
   `gc_pending_object_age_seconds`, `catalog_unpurged_tombstones`,
   `gc_reap_fence_age_seconds`), consumer lag (Kafka high-watermarks vs catalog
-  offsets → `ingest_consumer_lag{topic,partition}`, disabled when no topic is
-  configured), and cache dir (`ukield_cache_dir_free_ratio` every tick,
+  offsets → `ingest_consumer_lag{hypertable,topic,partition}`, disabled when no Kafka pipeline is selected), and cache dir (`ukield_cache_dir_free_ratio` every tick,
   `ukield_cache_dir_bytes` every Nth). Plus the standalone `/metrics` listener
   (`metrics_listen`) closing the P1 role-split gap, and the two P1-deferred
   ingest call-sites: `ingest_backpressure_deferrals_total` (added) and

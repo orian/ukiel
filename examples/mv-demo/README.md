@@ -16,7 +16,7 @@ make demo
 # Equivalent: python3 examples/mv-demo/demo.py start
 ```
 
-This builds `ukield`, starts this example's services, creates its topic and
+This builds `ukield`, starts this example's services, creates its LogAppendTime topic and
 bucket, waits for every server role to become ready, and loads 12 sample orders.
 It checks raw and MV totals for both tenants before printing **Demo ready**.
 Keep this terminal open. Ctrl-C gracefully stops the server and services;
@@ -122,3 +122,8 @@ MVs start at the source's current feed head on first selection. The runner waits
 for MV readiness before loading the sample, so it captures every demo order.
 For deployment and replay details, see
 [MV operations](../../docs/notes/2026-10-22-materialized-views.md).
+
+The demo uses explicit Kafka SQL ingestion (`orders_ingest_v1`) followed by the
+Parquet MV (`sales_v1`). Existing demos with legacy offsets need a verified
+stream `topic_id` pin on upgrade; follow the [adoption runbook](../../docs/notes/2026-10-26-kafka-sql-pipelines.md)
+to preserve data, or use the demo's explicit reset command for a fresh fixture.

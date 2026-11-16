@@ -18,7 +18,7 @@ pub use ids::{
 };
 pub use operation::{
     CompactionIntent, DeleteKeyIntent, IngestRange, MAX_OPERATION_KEY_LEN, MvIntent,
-    OperationError, OperationIdentity,
+    OperationError, OperationIdentity, PipelineIngestIntent,
 };
 pub use part::{ColumnRange, Part, PartMeta};
 pub use pipeline::{

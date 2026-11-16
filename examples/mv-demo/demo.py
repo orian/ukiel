@@ -26,7 +26,7 @@ STATE = HERE / ".state"
 CONFIG = tomllib.loads((HERE / "ukield.toml").read_text())
 BASE = "http://" + CONFIG["query"]["listen"]
 COMPOSE = ["docker", "compose", "--project-name", "ukiel-mv-demo", "--file", str(HERE / "compose.yaml")]
-TOPIC = CONFIG["tables"][0]["topic"]
+TOPIC = CONFIG["stream_tables"][0]["topic"]
 RAW_TOTALS = """SELECT product, COUNT(*) AS orders, SUM(quantity) AS units,
     SUM(amount_cents) AS revenue_cents FROM orders GROUP BY product ORDER BY product"""
 MV_TOTALS = """SELECT product, SUM(orders) AS orders, SUM(units) AS units,
