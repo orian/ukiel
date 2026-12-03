@@ -5,10 +5,10 @@
 > intent, guardrail, and metrics requirements below are acceptance criteria, not
 > optional adaptations.
 
-**Status:** MV implementation complete, 2026-10-22. The Parquet-to-Parquet worker,
-shared writer, immutable catalog definitions, and opt-in daemon role are
-implemented. Kafka-to-Parquet SQL routing and physical topic identity (R4) are
-still pending. R5's strict reader/in-flight memory accounting remains a hardening
+**Status:** MV implementation complete, 2026-10-22; Kafka-to-Parquet SQL
+ingestion and physical topic identity (R4) complete, 2026-11-16. The
+Parquet-to-Parquet worker, shared writer, immutable catalog definitions, and
+opt-in daemon role are implemented, and SQL pipelines replace `TableRoute`. R5's strict reader/in-flight memory accounting remains a hardening
 item; the implemented limits and temporary-memory boundary are explicit below.
 R6 and the operational handoff in R7 are resolved.
 
